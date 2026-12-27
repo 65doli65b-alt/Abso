@@ -1,0 +1,694 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/build.yml"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil preloader LeviLauncher
+        run: |
+          git init -q pl && cd pl
+          git fetch -q --depth 1 https://github.com/LiteLDev/preloader-android cc08b40a31471d3e2dedb267f5f17b28da2b0604
+          git checkout -q FETCH_HEAD
+
+      - name: Tulis source
+        run: |
+          mkdir mod
+          cat > mod/main.cpp <<'EOF'
+          #ifndef _GNU_SOURCE
+          #define _GNU_SOURCE 1
+          #endif
+          #include <algorithm>
+          #include <atomic>
+          #include <chrono>
+          #include <cmath>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <dlfcn.h>
+          #include <fcntl.h>
+          #include <link.h>
+          #include <cerrno>
+          #include <mutex>
+          #include <string>
+          #include <string_view>
+          #include <sys/mman.h>
+          #include <unistd.h>
+          #include <thread>
+          #include <vector>
+
+          #include <pl/Input.hpp>
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/memory/Hook.hpp>
+
+          namespace {
+
+          constexpr const char *kMain = "absword.main";
+          constexpr const char *kOpen = "absword.open";
+
+          std::atomic<bool> g_blockCommand{false}, g_hideEntity{false}, g_blockScript{false},
+              g_deleteAddon{false}, g_timeStop{false}, g_godMode{false}, g_noParticle{false},
+              g_mode{false};
+          std::atomic<int> g_modeIndex{0};
+          std::atomic<long long> g_pulseUntil{0}, g_lastUse{0};
+          constexpr const char *kModeNames[3] = {"1 WIPE", "2 TIME", "3 GOD"};
+
+          long long nowMs() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch()).count();
+          }
+
+          // ---------- Status tiap hook ----------
+          struct Status {
+            const char *name;
+            std::atomic<int> want{0}, ok{0}, wrong{0};
+            std::atomic<unsigned> calls{0};
+          };
+          enum { kTick, kRender, kCmd, kGod, kLevel, kUse, kAttack, kParticle, kScript, kCount };
+          Status g_status[kCount] = {{"Delete Entity"}, {"Delete Render"}, {"Block Command"},
+                                     {"God Mode"},      {"Time Stop"},     {"Use Pedang"},
+                                     {"Attack"},        {"Particle"},      {"Block Script"}};
+          std::atomic<bool> g_libFound{false};
+          std::mutex g_itemMutex;
+          std::string g_lastItem = "-";
+
+          void drawStatus(std::vector<pl::modmenu::DrawCommand> &out) {
+            using pl::modmenu::DrawCommand;
+            using Type = pl::modmenu::DrawCommandType;
+            const float s = std::max(0.6f, pl::modmenu::getHudSurfaceSize().height / 900.0f);
+            const float x = 8, y = 110;
+            const auto text = [&](float dx, float dy, uint32_t c, std::string t) {
+              out.push_back({.type = Type::Text, .x = x + dx * s, .y = y + dy * s,
+                             .color = c, .size = 16 * s, .text = std::move(t)});
+            };
+            out.push_back({.type = Type::RectFilled, .x = x, .y = y, .w = 270 * s,
+                           .h = (64 + kCount * 22) * s, .x3 = 10 * s, .color = 0xB0000000});
+            text(10, 22, 0xFFFFFFFF, g_libFound ? "NATIVE: lib ketemu" : "NATIVE: lib BELUM ketemu");
+            for (int i = 0; i < kCount; ++i) {
+              const Status &st = g_status[i];
+              const bool ok = st.want > 0 && st.ok == st.want;
+              std::string label = "...";
+              uint32_t color = 0xFFAAAAAA;
+              if (st.wrong > 0) { label = "BEDA VERSI"; color = 0xFFFFAA33; }
+              else if (ok) { label = "OK " + std::to_string(st.calls.load()); color = st.calls ? 0xFF4AE06A : 0xFFFFE45C; }
+              else if (st.want > 0) { label = "GAGAL " + std::to_string(st.ok.load()) + "/" + std::to_string(st.want.load()); color = 0xFFFF5555; }
+              text(10, 46 + i * 22, 0xFFDDDDDD, st.name);
+              text(150, 46 + i * 22, color, label);
+            }
+            std::lock_guard<std::mutex> lock(g_itemMutex);
+            text(10, 48 + kCount * 22, 0xFF99CCFF, "item: " + g_lastItem.substr(0, 26));
+          }
+
+          // ---------- Panel ----------
+          std::atomic<bool> g_uiOpen{false};
+          std::atomic<bool> g_uiAlive{false};
+          std::mutex g_uiMutex;
+          std::thread g_uiThread;
+
+          struct UiRow {
+            const char *id;
+            const char *title;
+            const char *sub;
+            std::atomic<bool> *state; // nullptr = belum tersedia
+            float knob;
+          };
+          UiRow g_rows[] = {
+              {"absword.block_command", "Block Command", "Tolak command berizin", &g_blockCommand, 0},
+              {"absword.delete_render", "Delete Render", "Sembunyikan entity", &g_hideEntity, 0},
+              {"absword.remove_script", "Remove Script", "Keluar lalu masuk world lagi", &g_blockScript, 0},
+              {"absword.delete_entity", "Delete Entity", "Hapus semua mob", &g_deleteAddon, 0},
+              {"absword.time_stop", "Time Stop", "Hentikan tick server", &g_timeStop, 0},
+              {"absword.god_mode", "God Mode", "Kebal damage", &g_godMode, 0},
+              {"absword.particle", "Delete Particle", "Cegah particle baru dari world", &g_noParticle, 0},
+              {"absword.mode", "Mode Senjata", "Use dan attack pakai pedang", &g_mode, 0},
+          };
+          constexpr int kRows = 8;
+
+          struct UiState {
+            float x = -1, y = -1, scale = 1;
+            float anim = 0, time = 0;
+            int pointer = -1, pressed = -1;
+            bool dragging = false;
+            float grabX = 0, grabY = 0;
+          } g_ui;
+
+          constexpr float kW = 460, kHead = 72, kRow = 56, kModes = 62;
+          constexpr float kH = kHead + kRows * kRow + kModes + 14;
+
+          uint32_t hsv(float h, uint32_t alpha) {
+            h = h - std::floor(h);
+            auto channel = [h](float n) {
+              const float k = std::fmod(n + h * 6.0f, 6.0f);
+              const float v = 1.0f - 0.75f * std::max(0.0f, std::min({k, 4.0f - k, 1.0f}));
+              return static_cast<uint32_t>(v * 255.0f);
+            };
+            return (alpha << 24) | (channel(5) << 16) | (channel(3) << 8) | channel(1);
+          }
+
+          // Dipanggil saat g_uiMutex terkunci.
+          void drawUi() {
+            using pl::modmenu::DrawCommand;
+            using Type = pl::modmenu::DrawCommandType;
+            std::vector<DrawCommand> out;
+            if (g_ui.anim > 0.01f) {
+              const float s = g_ui.scale;
+              const float ease = 1.0f - std::pow(1.0f - g_ui.anim, 3.0f);
+              const float ox = g_ui.x, oy = g_ui.y + (1.0f - ease) * 40.0f * s;
+              const auto fade = [ease](uint32_t c) {
+                const auto a = static_cast<uint32_t>((c >> 24) * ease);
+                return (a << 24) | (c & 0x00FFFFFFu);
+              };
+              const auto box = [&](float x, float y, float w, float h, float r, uint32_t c) {
+                out.push_back({.type = Type::RectFilled, .x = ox + x * s, .y = oy + y * s,
+                               .w = w * s, .h = h * s, .x3 = r * s, .color = fade(c)});
+              };
+              const auto text = [&](float x, float y, float size, uint32_t c, std::string t,
+                                    float w = 0, float h = 0) {
+                out.push_back({.type = Type::Text, .x = ox + x * s, .y = oy + y * s,
+                               .w = w * s, .h = h * s, .color = fade(c), .size = size * s,
+                               .text = std::move(t)});
+              };
+              const float hue = g_ui.time * 0.15f;
+
+              // Glow berlapis, lalu border pelangi dan badan panel.
+              for (int i = 4; i >= 1; --i)
+                box(-i * 4.0f, -i * 4.0f, kW + i * 8.0f, kH + i * 8.0f, 22.0f + i * 4.0f,
+                    hsv(hue, 14));
+              box(-3, -3, kW + 6, kH + 6, 23, hsv(hue, 255));
+              box(0, 0, kW, kH, 20, 0xF20B0D17);
+              box(8, 8, kW - 16, kHead - 14, 14, 0xFF151A2E);
+              text(24, 38, 25, 0xFFFFFFFF, "ABSOLUTE SWORD");
+              text(24, 58, 13, hsv(hue + 0.3f, 255), "doli of anpis");
+              box(kW - 62, 18, 42, 38, 12, 0xFF2A1520);
+              text(kW - 62, 18, 22, 0xFFFF5C7A, "X", 42, 38);
+              // Garis neon berjalan di bawah header.
+              for (int i = 0; i < 24; ++i)
+                box(14 + i * 18.0f, kHead - 2, 18, 3, 0, hsv(hue + i / 24.0f, 255));
+
+              for (int i = 0; i < kRows; ++i) {
+                const UiRow &row = g_rows[i];
+                const float y = kHead + 6 + i * kRow;
+                const bool on = row.knob > 0.5f;
+                const uint32_t accent = hsv(hue + i * 0.09f, 255);
+                box(10, y, kW - 20, kRow - 6, 13,
+                    g_ui.pressed == i ? 0xFF28304F : (on ? 0xFF1B2340 : 0xFF121626));
+                box(18, y + 12, 5, kRow - 30, 3, on ? accent : 0xFF39405A);
+                text(34, y + 24, 19, row.state ? 0xFFF2F4FF : 0xFF6B7088, row.title);
+                text(34, y + 42, 12, 0xFF8A91AD, row.sub);
+                if (row.state) {
+                  const float sx = kW - 90;
+                  if (on) box(sx - 3, y + 10, 70, 32, 16, hsv(hue + i * 0.09f, 70));
+                  box(sx, y + 13, 64, 26, 13, on ? accent : 0xFF2C3248);
+                  box(sx + 3 + row.knob * 38, y + 16, 20, 20, 10, 0xFFFFFFFF);
+                } else {
+                  box(kW - 96, y + 13, 72, 26, 13, 0xFF23283A);
+                  text(kW - 96, y + 13, 12, 0xFF777E99, "SOON", 72, 26);
+                }
+              }
+
+              const float my = kHead + 8 + kRows * kRow;
+              for (int i = 0; i < 3; ++i) {
+                const float x = 12 + i * 147.0f;
+                const bool sel = g_modeIndex.load() == i;
+                if (sel) box(x - 3, my - 3, 148, 50, 17, hsv(hue, 90));
+                box(x, my, 142, 44, 14, sel ? hsv(hue, 255) : 0xFF171C30);
+                text(x, my, 17, sel ? 0xFF0B0D17 : 0xFFB9C0DD,
+                     kModeNames[i], 142, 44);
+              }
+            }
+            drawStatus(out);
+            pl::modmenu::submitDrawCommands(kMain, out);
+          }
+
+          // Elemen di posisi sentuh: 0..6 baris, 10..12 mode, 20 tutup, 21 header, -1 kosong.
+          int hitTest(float px, float py) {
+            const float x = (px - g_ui.x) / g_ui.scale, y = (py - g_ui.y) / g_ui.scale;
+            if (x < 0 || y < 0 || x > kW || y > kH) return -2;
+            if (y < kHead) return x > kW - 72 ? 20 : 21;
+            const float ry = y - kHead - 6;
+            if (ry >= 0 && ry < kRows * kRow) return static_cast<int>(ry / kRow);
+            const float my = kHead + 8 + kRows * kRow;
+            if (y >= my && y <= my + 44 && x >= 12)
+              return 10 + std::min(2, static_cast<int>((x - 12) / 147.0f));
+            return -1;
+          }
+
+          // action mengikuti MotionEvent: 0 down, 1 up, 2 move, 3 cancel, 5/6 jari tambahan.
+          bool onUiTouch(const pl::input::TouchEvent &e) {
+            {
+              std::lock_guard<std::mutex> lock(g_uiMutex);
+              if (e.action == 0 || e.action == 5) {
+                if (!g_uiOpen || g_ui.pointer != -1) return false;
+                const int hit = hitTest(e.x, e.y);
+                if (hit == -2) return false; // di luar panel: diteruskan ke game
+                g_ui.pointer = e.pointerId;
+                g_ui.pressed = hit;
+                g_ui.dragging = hit == 21;
+                g_ui.grabX = e.x - g_ui.x;
+                g_ui.grabY = e.y - g_ui.y;
+                return true;
+              }
+              if (e.pointerId != g_ui.pointer) return false;
+              if (e.action == 2) {
+                if (g_ui.dragging) {
+                  g_ui.x = e.x - g_ui.grabX;
+                  g_ui.y = e.y - g_ui.grabY;
+                }
+                return true;
+              }
+              if (e.action == 1 || e.action == 6 || e.action == 3) {
+                const int hit = hitTest(e.x, e.y);
+                if (e.action != 3 && hit == g_ui.pressed) {
+                  if (hit == 20) g_uiOpen = false;
+                  else if (hit >= 10 && hit <= 12) g_modeIndex = hit - 10;
+                  else if (hit >= 0 && hit < kRows && g_rows[hit].state) {
+                    g_rows[hit].state->store(!g_rows[hit].state->load());
+                  }
+                }
+                g_ui.pointer = g_ui.pressed = -1;
+                g_ui.dragging = false;
+              }
+            }
+            return true;
+          }
+
+          void toggleUi() {
+            std::lock_guard<std::mutex> lock(g_uiMutex);
+            const auto screen = pl::modmenu::getHudSurfaceSize();
+            const float w = screen.width > 0 ? screen.width : 1280;
+            const float h = screen.height > 0 ? screen.height : 720;
+            g_ui.scale = std::min(h * 0.94f / kH, w * 0.6f / kW);
+            if (g_ui.x < 0) {
+              g_ui.x = (w - kW * g_ui.scale) / 2;
+              g_ui.y = (h - kH * g_ui.scale) / 2;
+            }
+            g_uiOpen = !g_uiOpen;
+          }
+
+          void startUi() {
+            static const bool registered =
+                (pl::input::registerTouchCallback(onUiTouch), true);
+            (void)registered;
+            if (g_uiAlive.exchange(true)) return;
+            g_uiThread = std::thread([] {
+              int idle = 0;
+              while (g_uiAlive) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(33));
+                std::lock_guard<std::mutex> lock(g_uiMutex);
+                const float target = g_uiOpen ? 1.0f : 0.0f;
+                // Panel tertutup: status tetap diperbarui tiap ~0,3 detik.
+                if (target == 0 && g_ui.anim == 0 && ++idle % 10 != 0) continue;
+                g_ui.anim += std::clamp(target - g_ui.anim, -0.18f, 0.12f);
+                g_ui.time += 0.033f;
+                for (auto &row : g_rows) {
+                  const float goal = row.state && row.state->load() ? 1.0f : 0.0f;
+                  row.knob += (goal - row.knob) * 0.35f;
+                }
+                drawUi();
+              }
+            });
+          }
+
+          void stopUi() {
+            g_uiOpen = false;
+            g_uiAlive = false;
+            if (g_uiThread.joinable()) g_uiThread.join();
+            std::lock_guard<std::mutex> lock(g_uiMutex);
+            g_ui.anim = 0;
+            g_ui.pointer = g_ui.pressed = -1;
+            pl::modmenu::submitDrawCommands(kMain, {});
+          }
+
+          // ---------- Pencari vtable di library yang sudah dimuat ----------
+          struct Seg { uintptr_t start, end; unsigned flags; };
+          uintptr_t g_base = 0;
+          std::vector<Seg> g_segs;
+
+          int onModule(dl_phdr_info *info, size_t, void *) {
+            if (!info->dlpi_name || !std::strstr(info->dlpi_name, "libminecraftpe.so")) return 0;
+            g_base = info->dlpi_addr;
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+              const auto &p = info->dlpi_phdr[i];
+              if (p.p_type == PT_LOAD && (p.p_flags & PF_R))
+                g_segs.push_back({g_base + p.p_vaddr, g_base + p.p_vaddr + p.p_memsz, p.p_flags});
+            }
+            return 1;
+          }
+
+          bool isCode(uintptr_t a) {
+            for (const auto &s : g_segs)
+              if ((s.flags & PF_X) && a >= s.start && a < s.end) return true;
+            return false;
+          }
+
+          // Alamat di segmen data yang isinya == value.
+          std::vector<uintptr_t> findPointers(uintptr_t value) {
+            std::vector<uintptr_t> found;
+            for (const auto &s : g_segs) {
+              if (s.flags & PF_X) continue;
+              for (uintptr_t a = (s.start + 7) & ~uintptr_t(7); a + 8 <= s.end; a += 8)
+                if (*reinterpret_cast<uintptr_t *>(a) == value) found.push_back(a);
+            }
+            return found;
+          }
+
+          uintptr_t findVtable(const char *name) {
+            std::string key(1, '\0');
+            key += name;
+            key += '\0';
+            for (const auto &s : g_segs) {
+              if (s.flags & (PF_X | PF_W)) continue;
+              const void *hit = memmem(reinterpret_cast<void *>(s.start), s.end - s.start,
+                                       key.data(), key.size());
+              if (!hit) continue;
+              for (uintptr_t nameRef : findPointers(reinterpret_cast<uintptr_t>(hit) + 1))
+                for (uintptr_t ref : findPointers(nameRef - 8))
+                  if (*reinterpret_cast<uintptr_t *>(ref - 8) == 0 &&
+                      isCode(*reinterpret_cast<uintptr_t *>(ref + 8)))
+                    return ref + 8;
+            }
+            return 0;
+          }
+
+          uintptr_t slotOf(uintptr_t vtable, size_t slot) {
+            return vtable ? reinterpret_cast<uintptr_t *>(vtable)[slot] : 0;
+          }
+
+          // expected = offset fungsi di libminecraftpe.so yang dianalisis. Beda = tidak di-hook.
+          template <typename T>
+          void hookSlot(int id, uintptr_t vtable, size_t slot, uintptr_t expected, T detour, T *original) {
+            Status &st = g_status[id];
+            ++st.want;
+            const uintptr_t target = slotOf(vtable, slot);
+            if (!target) return;
+            if (target - g_base != expected) { ++st.wrong; return; }
+            if (pl::memory::hook(reinterpret_cast<void *>(target), reinterpret_cast<void *>(detour),
+                                 reinterpret_cast<void **>(original)) == 0)
+              ++st.ok;
+          }
+
+          // Tukar satu pointer di vtable. Dipakai untuk fungsi pendek yang tidak aman di-hook inline.
+          bool writePointer(uintptr_t at, uintptr_t value) {
+            const uintptr_t size = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+            void *page = reinterpret_cast<void *>(at & ~(size - 1));
+            if (mprotect(page, size, PROT_READ | PROT_WRITE) != 0) return false;
+            __atomic_store_n(reinterpret_cast<uintptr_t *>(at), value, __ATOMIC_SEQ_CST);
+            // Dibiarkan RW: halaman bisa berisi data yang masih ditulis game.
+            return true;
+          }
+
+          template <typename T>
+          void swapSlot(int id, uintptr_t vtable, size_t slot, uintptr_t expected, T detour, T *original) {
+            Status &st = g_status[id];
+            ++st.want;
+            const uintptr_t target = slotOf(vtable, slot);
+            if (!target) return;
+            if (target - g_base != expected) { ++st.wrong; return; }
+            *original = reinterpret_cast<T>(target);
+            if (writePointer(vtable + slot * 8, reinterpret_cast<uintptr_t>(detour))) ++st.ok;
+          }
+
+          // Sama, tapi untuk semua vtable yang mewarisi fungsi tersebut.
+          template <typename T>
+          void swapEverywhere(int id, uintptr_t vtable, size_t slot, uintptr_t expected, T detour, T *original) {
+            Status &st = g_status[id];
+            ++st.want;
+            const uintptr_t target = slotOf(vtable, slot);
+            if (!target) return;
+            if (target - g_base != expected) { ++st.wrong; return; }
+            *original = reinterpret_cast<T>(target);
+            bool done = false;
+            for (uintptr_t at : findPointers(target))
+              done = writePointer(at, reinterpret_cast<uintptr_t>(detour)) || done;
+            if (done) ++st.ok;
+          }
+
+          // ---------- Detour ----------
+          uintptr_t g_playerRemove = 0, g_serverLevelVtable = 0;
+
+          bool isPlayer(void *actor) {
+            void **vt = *reinterpret_cast<void ***>(actor);
+            return reinterpret_cast<uintptr_t>(vt[12]) == g_playerRemove;
+          }
+          void removeActor(void *actor) {
+            void **vt = *reinterpret_cast<void ***>(actor);
+            reinterpret_cast<void (*)(void *)>(vt[12])(actor);
+          }
+
+          using VoidFn = void (*)(void *);
+          VoidFn g_mobTick = nullptr, g_levelTick = nullptr;
+          void mobTickHook(void *self) {
+            ++g_status[kTick].calls;
+            if (!isPlayer(self)) {
+              if (g_deleteAddon || nowMs() < g_pulseUntil) { removeActor(self); return; }
+              if (g_timeStop) return;
+            }
+            g_mobTick(self);
+          }
+          void levelTickHook(void *self) {
+            ++g_status[kLevel].calls;
+            // Hanya sisi server yang dihentikan supaya kamu tetap bisa gerak.
+            if (g_timeStop && *reinterpret_cast<uintptr_t *>(self) == g_serverLevelVtable) return;
+            g_levelTick(self);
+          }
+
+          using BoolFn = bool (*)(void *);
+          BoolFn g_invisible = nullptr;
+          bool invisibleHook(void *self) {
+            ++g_status[kRender].calls;
+            if (g_hideEntity && !isPlayer(self)) return true;
+            return g_invisible(self);
+          }
+
+          using HurtFn = bool (*)(void *, void *);
+          HurtFn g_invulnerable = nullptr;
+          bool invulnerableHook(void *self, void *source) {
+            ++g_status[kGod].calls;
+            return g_godMode ? true : g_invulnerable(self, source);
+          }
+
+          using PermFn = uintptr_t (*)(void *);
+          PermFn g_perm[4] = {};
+          template <int N> uintptr_t permHook(void *self) {
+            ++g_status[kCmd].calls;
+            return g_blockCommand ? 0 : g_perm[N](self);
+          }
+
+          // Semua argumen particle berupa pointer/angka bulat, diteruskan apa adanya.
+          using ParticleFn = uintptr_t (*)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                           uintptr_t, uintptr_t, uintptr_t);
+          ParticleFn g_particle[6] = {};
+          template <int N>
+          uintptr_t particleHook(void *s, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d,
+                                 uintptr_t e, uintptr_t f, uintptr_t g) {
+            ++g_status[kParticle].calls;
+            return g_noParticle ? 0 : g_particle[N](s, a, b, c, d, e, f, g);
+          }
+
+          // ---------- Pedang: use dan attack ----------
+          std::string itemName(void *stack) {
+            if (!stack) return "-";
+            void **vt = *reinterpret_cast<void ***>(stack);
+            return reinterpret_cast<std::string (*)(void *)>(vt[7])(stack);
+          }
+          bool isOurSword(void *stack) {
+            const std::string name = itemName(stack);
+            {
+              std::lock_guard<std::mutex> lock(g_itemMutex);
+              g_lastItem = name;
+            }
+            return name.find("doli_sword") != std::string::npos;
+          }
+
+          void runMode() {
+            const long long now = nowMs();
+            if (now - g_lastUse.exchange(now) < 600) return; // client + server memanggil dua kali
+            const int mode = g_modeIndex.load();
+            if (mode == 0) g_pulseUntil = now + 800;
+            else if (mode == 1) g_timeStop = !g_timeStop.load();
+            else g_godMode = !g_godMode.load();
+          }
+
+          using GameFn = uintptr_t (*)(void *, void *, uintptr_t, uintptr_t);
+          GameFn g_useItem = nullptr, g_attack = nullptr;
+          uintptr_t useItemHook(void *self, void *item, uintptr_t a, uintptr_t b) {
+            ++g_status[kUse].calls;
+            if (isOurSword(item) && g_mode) runMode();
+            return g_useItem(self, item, a, b);
+          }
+          uintptr_t attackHook(void *self, void *target, uintptr_t a, uintptr_t b) {
+            ++g_status[kAttack].calls;
+            bool sword = false;
+            void *player = *reinterpret_cast<void **>(static_cast<char *>(self) + 8);
+            if (player && isPlayer(player)) {
+              void **vt = *reinterpret_cast<void ***>(player);
+              sword = isOurSword(reinterpret_cast<void *(*)(void *)>(vt[78])(player));
+            }
+            const uintptr_t result = g_attack(self, target, a, b);
+            if (g_mode && sword && target && !isPlayer(target)) removeActor(target);
+            return result;
+          }
+
+          // ---------- Blokir script addon: file .js di behavior_packs tidak bisa dibuka ----------
+          bool isAddonScript(const char *path) {
+            if (!g_blockScript || !path || !std::strstr(path, "behavior_packs")) return false;
+            const size_t n = std::strlen(path);
+            if (n < 3 || std::strcmp(path + n - 3, ".js") != 0) return false;
+            ++g_status[kScript].calls;
+            return true;
+          }
+          using OpenFn = int (*)(const char *, int, mode_t);
+          using Open2Fn = int (*)(const char *, int);
+          using FopenFn = FILE *(*)(const char *, const char *);
+          OpenFn g_open = nullptr;
+          Open2Fn g_open2 = nullptr;
+          FopenFn g_fopen = nullptr;
+          int openHook(const char *p, int flags, mode_t mode) {
+            if (isAddonScript(p)) { errno = ENOENT; return -1; }
+            return g_open(p, flags, mode);
+          }
+          int open2Hook(const char *p, int flags) {
+            if (isAddonScript(p)) { errno = ENOENT; return -1; }
+            return g_open2(p, flags);
+          }
+          FILE *fopenHook(const char *p, const char *mode) {
+            if (isAddonScript(p)) { errno = ENOENT; return nullptr; }
+            return g_fopen(p, mode);
+          }
+          template <typename T> void hookLibc(const char *symbol, T detour, T *original) {
+            Status &st = g_status[kScript];
+            ++st.want;
+            void *target = dlsym(RTLD_DEFAULT, symbol);
+            if (target && pl::memory::hook(target, reinterpret_cast<void *>(detour),
+                                           reinterpret_cast<void **>(original)) == 0)
+              ++st.ok;
+          }
+
+          void installAll() {
+            hookLibc<OpenFn>("open", openHook, &g_open);
+            hookLibc<Open2Fn>("__open_2", open2Hook, &g_open2);
+            hookLibc<FopenFn>("fopen", fopenHook, &g_fopen);
+
+            for (int i = 0; i < 120 && g_segs.empty(); ++i) {
+              dl_iterate_phdr(onModule, nullptr);
+              if (g_segs.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+            if (g_segs.empty()) return;
+            g_libFound = true;
+
+            const uintptr_t serverPlayer = findVtable("12ServerPlayer");
+            g_playerRemove = slotOf(serverPlayer, 12);
+            if (!g_playerRemove) {
+              for (auto &st : g_status)
+                if (st.want == 0) st.want = 1; // tampil GAGAL
+              return;
+            }
+            g_serverLevelVtable = findVtable("11ServerLevel");
+            const uintptr_t clientLevel = findVtable("11ClientLevel");
+            const uintptr_t survival = findVtable("12SurvivalMode");
+
+            hookSlot<VoidFn>(kTick, findVtable("3Mob"), 25, 0xfa6a734, mobTickHook, &g_mobTick);
+            swapEverywhere<BoolFn>(kRender, findVtable("5Actor"), 32, 0xfda5a34, invisibleHook, &g_invisible);
+            swapSlot<PermFn>(kCmd, findVtable("19PlayerCommandOrigin"), 10, 0xf4372c8, permHook<0>, &g_perm[0]);
+            swapSlot<PermFn>(kCmd, findVtable("18BlockCommandOrigin"), 10, 0xf437e6c, permHook<1>, &g_perm[1]);
+            swapSlot<PermFn>(kCmd, findVtable("18ActorCommandOrigin"), 10, 0xf43b8f0, permHook<2>, &g_perm[2]);
+            swapSlot<PermFn>(kCmd, findVtable("19ServerCommandOrigin"), 10, 0xf436c8c, permHook<3>, &g_perm[3]);
+            hookSlot<HurtFn>(kGod, serverPlayer, 64, 0x10207d70, invulnerableHook, &g_invulnerable);
+            hookSlot<VoidFn>(kLevel, g_serverLevelVtable, 120, 0x10b0f794, levelTickHook, &g_levelTick);
+            hookSlot<GameFn>(kUse, survival, 12, 0x100a2060, useItemHook, &g_useItem);
+            hookSlot<GameFn>(kAttack, survival, 16, 0x100a1dfc, attackHook, &g_attack);
+            swapSlot<ParticleFn>(kParticle, g_serverLevelVtable, 123, 0x10b13480, particleHook<0>, &g_particle[0]);
+            swapSlot<ParticleFn>(kParticle, clientLevel, 123, 0x10b13480, particleHook<0>, &g_particle[0]);
+            swapSlot<ParticleFn>(kParticle, g_serverLevelVtable, 187, 0x10b11f3c, particleHook<1>, &g_particle[1]);
+            swapSlot<ParticleFn>(kParticle, clientLevel, 187, 0x10b11f3c, particleHook<1>, &g_particle[1]);
+            swapSlot<ParticleFn>(kParticle, g_serverLevelVtable, 254, 0x10b17c88, particleHook<2>, &g_particle[2]);
+            swapSlot<ParticleFn>(kParticle, clientLevel, 254, 0x10b17c88, particleHook<2>, &g_particle[2]);
+            swapSlot<ParticleFn>(kParticle, g_serverLevelVtable, 255, 0x10b17c90, particleHook<3>, &g_particle[3]);
+            swapSlot<ParticleFn>(kParticle, clientLevel, 255, 0x10b17c90, particleHook<3>, &g_particle[3]);
+            swapSlot<ParticleFn>(kParticle, g_serverLevelVtable, 256, 0x10b17c98, particleHook<4>, &g_particle[4]);
+            swapSlot<ParticleFn>(kParticle, clientLevel, 256, 0x10b17c98, particleHook<4>, &g_particle[4]);
+            swapSlot<ParticleFn>(kParticle, g_serverLevelVtable, 258, 0x10b17ca8, particleHook<5>, &g_particle[5]);
+            swapSlot<ParticleFn>(kParticle, clientLevel, 258, 0x10b17ca8, particleHook<5>, &g_particle[5]);
+          }
+
+          class SwordMod {
+          public:
+            bool load(pl::mod::ModContext &) { return true; }
+            bool enable(pl::mod::ModContext &) {
+              bool ok = pl::modmenu::ModuleBuilder(kMain, "Absolute Sword")
+                            .description("Tombol AS, panel, dan status native")
+                            .defaultEnabled(true)
+                            .registerModule();
+              ok = pl::modmenu::ButtonBuilder(kOpen, "Buka Absolute Sword")
+                       .moduleId(kMain)
+                       .label("AS")
+                       .behavior(pl::modmenu::ButtonBehavior::Click)
+                       .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
+                       .onEvent([](std::string_view, pl::modmenu::ButtonEvent event, float) {
+                         if (event == pl::modmenu::ButtonEvent::Click) toggleUi();
+                       })
+                       .registerButton() && ok;
+              startUi();
+              static const bool once = (std::thread(installAll).detach(), true);
+              (void)once;
+              return ok;
+            }
+            bool disable(pl::mod::ModContext &) {
+              stopUi();
+              g_blockCommand = g_hideEntity = g_blockScript = g_deleteAddon = false;
+              g_timeStop = g_godMode = g_noParticle = g_mode = false;
+              pl::modmenu::unregisterButton(kOpen);
+              pl::modmenu::unregisterModule(kMain);
+              return true;
+            }
+            bool unload(pl::mod::ModContext &) { return true; }
+          };
+
+          SwordMod g_mod;
+
+          } // namespace
+
+          PL_REGISTER_MOD(SwordMod, g_mod)
+          EOF
+          cat > mod/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(absword LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../pl preloader)
+          add_library(absword SHARED main.cpp)
+          target_link_libraries(absword PRIVATE preloader fmt::fmt log)
+          EOF
+          cat > mod/manifest.json <<'EOF'
+          {
+            "type": "preload-native",
+            "name": "Absolute Sword",
+            "author": "doli of anpis",
+            "version": "2.0.0",
+            "entry": "libabsword.so",
+            "minecraft_versions": []
+          }
+          EOF
+
+      - name: Compile
+        run: |
+          echo y | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" > /dev/null
+          cmake -S mod -B out -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/28.2.13676358/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_shared
+          cmake --build out --target absword -j4
+
+      - name: Bungkus levipack
+        run: |
+          mkdir pack
+          cp out/libabsword.so mod/manifest.json pack/
+          cd pack && zip -r ../AbsoluteSword.levipack .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AbsoluteSword
+          path: AbsoluteSword.levipack
