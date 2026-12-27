@@ -361,7 +361,7 @@ jobs:
             key += name;
             key += '\0';
             for (const auto &s : g_segs) {
-              if (s.flags & (PF_X | PF_W)) continue;
+              if (s.flags & PF_W) continue; // nama kelas ada di segmen R+X, jangan dilewati
               const void *hit = memmem(reinterpret_cast<void *>(s.start), s.end - s.start,
                                        key.data(), key.size());
               if (!hit) continue;
@@ -668,7 +668,7 @@ jobs:
             "type": "preload-native",
             "name": "Absolute Sword",
             "author": "doli of anpis",
-            "version": "2.0.0",
+            "version": "2.1.0",
             "entry": "libabsword.so",
             "minecraft_versions": []
           }
